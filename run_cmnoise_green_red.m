@@ -2,8 +2,8 @@ function result = run_cmnoise_green_red(varargin)
 
 %RUN_CMNOISE_GREEN_RED Run short and long green-light imaging sessions.
 %   Both acquisition stages use GREEN illumination. The function name is
-%   retained for existing callers. Short sessions can be repeated before
-%   continuing to the long recording.
+%   retained for existing callers. Choose SHORT or LONG at the initial
+%   preview prompt. After SHORT, repeat it, continue to LONG, or finish.
 %   short_repetitions / short_sweeps_per_block default to 1 / 5.
 %   long_repetitions / long_sweeps_per_block default to 5 / 5.
 %   The original repetitions / sweeps_per_block options also set long runs.
@@ -437,32 +437,25 @@ if result.camera_preview
     pause(max(0.5,2/result.camera_fps));
     drawnow;
 
-    disp('Adjust camera, then press any key / q to abort.');
-
-    % Ignore keys that are already held and wait for a new key press.
-    % This keeps the preview responsive and avoids KbReleaseWait hanging
-    % indefinitely on a device that reports a stuck key.
-    previewKeyCode = wait_for_new_key(true);
-
-    if previewKeyCode(KbName('q')) || ...
-            previewKeyCode(KbName('Q'))
-        quitRequested = true;
-    end
-
-    if quitRequested
-        cleanup_resources();
-        return;
-    end
-
-    if ~result.camera_preview_during_experiment
-        closepreview(vid);
-        cameraPreviewStarted = false;
-        drawnow;
-    end
+    disp('Adjust the camera in the preview.');
 end
 
-% Create the output folders only after preview has been accepted. When
-% camera_preview is disabled, create them immediately before display setup.
+disp(['Confirm the GREEN light is ON. ' ...
+    'Press S for SHORT / L for LONG / Q to abort.']);
+initialSessionChoice = wait_for_choice({'q','s','l'},true);
+
+if strcmp(initialSessionChoice,'q')
+    cleanup_resources();
+    return;
+end
+
+if cameraPreviewStarted && ~result.camera_preview_during_experiment
+    closepreview(vid);
+    cameraPreviewStarted = false;
+    drawnow;
+end
+
+% Create output folders after the operator chooses a recording mode.
 if ~exist(cameraRootFolder,'dir')
     mkdir(cameraRootFolder);
 end
@@ -587,25 +580,13 @@ Priority(topPriorityLevel);
 
 %% -------------------- Short green-light imaging --------------------
 try
-    repeatShortSession = true;
+    repeatShortSession = strcmp(initialSessionChoice,'s');
 
     while repeatShortSession
         Screen('FillRect',wininfo.w,[128,128,128]);
         Screen('DrawText',wininfo.w,'GREEN-LIGHT IMAGING (SHORT)', ...
             60,50,[0 255 0]);
-        Screen('DrawText',wininfo.w, ...
-            'Is the GREEN light ON? Press S to start SHORT / Q to abort.', ...
-            60,75,[0 255 0]);
         Screen('Flip',wininfo.w);
-
-        disp(['Is the GREEN light ON? Press S to start SHORT ' ...
-            'green-light imaging / Q to abort.']);
-        shortStartChoice = wait_for_choice({'s','q'},false);
-
-        if strcmp(shortStartChoice,'q')
-            quitRequested = true;
-            break;
-        end
 
         shortSessionIndex = result.short.sessionCount + 1;
         activeShortSessionIndex = shortSessionIndex;
@@ -622,22 +603,18 @@ try
         Screen('DrawText',wininfo.w, ...
             ['Press R to repeat SHORT green-light imaging / ' ...
             'C to continue to LONG green-light imaging / ' ...
-            'Q to abort.'], ...
+            'Q to finish.'], ...
             60,75,[0 255 0]);
         Screen('Flip',wininfo.w);
 
         disp(['Short green-light imaging completed. Press R to repeat / ' ...
             'C to continue to LONG green-light imaging / ' ...
-            'Q to abort.']);
+            'Q to finish.']);
         shortEndChoice = wait_for_choice({'r','c','q'},false);
 
-        if strcmp(shortEndChoice,'r')
-            repeatShortSession = true;
-        elseif strcmp(shortEndChoice,'c')
-            repeatShortSession = false;
-        else
+        repeatShortSession = strcmp(shortEndChoice,'r');
+        if strcmp(shortEndChoice,'q')
             quitRequested = true;
-            break;
         end
     end
 catch ME
