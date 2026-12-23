@@ -45,6 +45,9 @@ scaleby = 0.5;
 xRes = RectWidth(Screen('Rect', screenNumber))*scaleby;
 yRes = RectHeight(Screen('Rect', screenNumber))*scaleby;
 fitSize = [xRes,yRes];
+fprintf(['Stimulus display: PTB screen %d of %s, physical %d x %d, ' ...
+    'logical %d x %d pixels.\n'],screenNumber,mat2str(availableScreens), ...
+    xRes/scaleby,yRes/scaleby,xRes,yRes);
 %
 AssertOpenGL; % Psychtoolbox function
 

@@ -16,7 +16,7 @@ function result = run_cmnoise_green_red(varargin)
 p = inputParser;
 p.addParameter('rig',0);
 p.addParameter('skipsynctests',1);
-p.addParameter('animalid','c03');
+p.addParameter('animalid','a04');
 p.addParameter('depth','000');
 p.addParameter('repetitions',5);
 p.addParameter('stimduration',180);
@@ -26,7 +26,7 @@ p.addParameter('DScreen',10);
 p.addParameter('VertScreenSize',15);
 p.addParameter('HorzScreenSize',20);
 p.addParameter('fullscreen',1);
-p.addParameter('screenNumber',2); % Psychtoolbox display index for stimulus output.
+p.addParameter('screenNumber',2); % Current rig: 1280-by-800 stimulus monitor.
 p.addParameter('sFreqs',0.04);
 p.addParameter('tFreqs',1);
 p.addParameter('contrast_list',[1]);
