@@ -6,13 +6,19 @@ function analysis = analyze_cmnoise_retinotopy(sessionFolder,varargin)
 %   ANALYSIS = ANALYZE_CMNOISE_RETINOTOPY(SESSIONFOLDER) interactively
 %   selects a short or long green-light recording from SESSIONFOLDER.
 %   Legacy green/red recordings and session_type values remain supported.
+%   Long analysis uses completed blocks from the saved acquisition metadata.
+%   Moving frames are aligned to the first baseline using vessel contrast.
+%   registration_roi optionally selects [x y width height] in the rotated
+%   baseline frame, in native pixels, without cropping the output maps.
+%   motion_warning_threshold_pix warns once per block at 4 native pixels
+%   by default, relative to the session reference or the block start.
 %
 %   The pipeline implements the processing described in Nsiangani et al.
 %   (Scientific Reports, 2022; doi:10.1038/s41598-022-05932-2):
 %     1. Delta absorbance = log10(Ia/I0), where I0 defaults to each
 %        block's gray pre-ITI; no separately recorded baseline is required.
 %     2. Per-sweep DFT at the aperture sweep frequency using all sweep frames.
-%     3. Retain sweeps only when DFT-phase normalized variance > 0.6.
+%     3. Retain sweeps above the configured DFT phase-variance threshold.
 %     4. Spatially filter retained-trial averages before absolute phase.
 %     5. Absolute phase = (forward - reverse)/2.
 %     6. VFS = sin(elevation-gradient angle - azimuth-gradient angle).
@@ -72,8 +78,14 @@ p.addParameter('registration_sample_frames',40, ...
 p.addParameter('registration_sample_frames_per_sweep',5, ...
     @(x)isnumeric(x) && isscalar(x) && isfinite(x) && ...
     x >= 1 && mod(x,1) == 0);
+% Optional reference-image rectangle [x y width height], before binning.
+p.addParameter('registration_roi',[], ...
+    @(x)isempty(x) || (isnumeric(x) && numel(x) == 4 && ...
+    all(isfinite(x)) && all(x(3:4) > 0)));
 p.addParameter('register_sweeps',true, ...
     @(x)islogical(x) || (isnumeric(x) && isscalar(x)));
+p.addParameter('motion_warning_threshold_pix',4, ...
+    @(x)isnumeric(x) && isscalar(x) && isreal(x) && isfinite(x) && x > 0);
 p.addParameter('temporal_stride',1, ...
     @(x)isnumeric(x) && isscalar(x) && isfinite(x) && ...
     x >= 1 && mod(x,1) == 0);
@@ -191,9 +203,11 @@ repetitionAggregates = repmat( ...
     new_direction_aggregate(mapSize),cfg.nRepetitions,1);
 qcTables = cell(cfg.nBlocks,1);
 analysisBlocks = repmat(struct( ...
-    'name',"",'repetition',NaN,'directionIndex',NaN, ...
+    'name',"",'blockIndex',NaN,'repetition',NaN,'directionIndex',NaN, ...
     'tifFile',"",'registrationShiftXY_pix',[0 0], ...
     'sweepRegistrationShiftXY_pix',[], ...
+    'motionSampleCount',0,'motionShiftRangeXY_pix',[], ...
+    'frameRegistrationShiftXY_pix',[], ...
     'timingSource',"",'baselineSource',"", ...
     'baselineFrameCount',0, ...
     'normalizedVariance',[], ...
@@ -206,7 +220,7 @@ blockBaselines = cell(cfg.nBlocks,1);
 for blockIndex = 1:cfg.nBlocks
     blockConfigs{blockIndex} = make_direction_block_config(cfg,blockIndex);
     blockBaselines{blockIndex} = ...
-        baselineMeans{cfg.blockRepetition(blockIndex)};
+        baselineMeans{cfg.blockRepetitionIndex(blockIndex)};
 end
 
 batchSize = resolve_parallel_batch_size(opts,cfg.nBlocks);
@@ -235,11 +249,11 @@ for batchStart = 1:batchSize:cfg.nBlocks
     for batchIndex = 1:numel(batchBlockIndices)
         blockIndex = batchBlockIndices(batchIndex);
         blockResult = batchResults{batchIndex};
-        repetitionIndex = cfg.blockRepetition(blockIndex);
-        directionIndex = direction_name_to_index( ...
-            cfg.blockNames(blockIndex));
+        repetitionIndex = cfg.blockRepetitionIndex(blockIndex);
+        repetitionNumber = cfg.blockRepetition(blockIndex);
+        directionIndex = cfg.blockDirectionIndex(blockIndex);
         print_block_progress( ...
-            cfg,blockIndex,repetitionIndex,blockResult);
+            cfg,blockIndex,repetitionNumber,blockResult);
 
         repetitionAggregates(repetitionIndex) = ...
             add_block_to_aggregate( ...
@@ -247,7 +261,8 @@ for batchStart = 1:batchSize:cfg.nBlocks
             directionIndex);
 
         analysisBlocks(blockIndex).name = cfg.blockNames(blockIndex);
-        analysisBlocks(blockIndex).repetition = repetitionIndex;
+        analysisBlocks(blockIndex).blockIndex = cfg.originalBlockIndices(blockIndex);
+        analysisBlocks(blockIndex).repetition = repetitionNumber;
         analysisBlocks(blockIndex).directionIndex = directionIndex;
         analysisBlocks(blockIndex).tifFile = ...
             string(cfg.blockFiles{blockIndex});
@@ -255,6 +270,11 @@ for batchStart = 1:batchSize:cfg.nBlocks
             blockResult.registrationShiftXY_pix;
         analysisBlocks(blockIndex).sweepRegistrationShiftXY_pix = ...
             blockResult.sweepRegistrationShiftXY_pix;
+        analysisBlocks(blockIndex).motionSampleCount = blockResult.motionSampleCount;
+        analysisBlocks(blockIndex).motionShiftRangeXY_pix = ...
+            blockResult.motionShiftRangeXY_pix;
+        analysisBlocks(blockIndex).frameRegistrationShiftXY_pix = ...
+            blockResult.frameRegistrationShiftXY_pix;
         analysisBlocks(blockIndex).timingSource = ...
             string(blockResult.timingSource);
         analysisBlocks(blockIndex).baselineSource = ...
@@ -297,19 +317,20 @@ for sigmaIndex = 1:nSpatialFilterSigmas
         repetitionMap = make_retinotopy_maps( ...
             repetitionAggregates(repetitionIndex),cfg,spatialSigma, ...
             opts.vfs_post_filter_sigma);
-        repetitionMap.repetition = repetitionIndex;
+        repetitionNumber = cfg.repetitionNumbers(repetitionIndex);
+        repetitionMap.repetition = repetitionNumber;
         sigmaRepetitionMaps{repetitionIndex} = repetitionMap;
 
         if sigmaIndex == representativeSigmaIndex
             repetitionFile = fullfile(outputFolder,sprintf( ...
-                'repetition_%02d_maps.mat',repetitionIndex));
+                'repetition_%02d_maps.mat',repetitionNumber));
             save(repetitionFile,'repetitionMap','-v7.3');
 
             plot_maps(repetitionMap,cfg,opts, ...
                 fullfile(outputFolder,sprintf( ...
-                'repetition_%02d_maps.png',repetitionIndex)), ...
+                'repetition_%02d_maps.png',repetitionNumber)), ...
                 sprintf('%s repetition %d (th1 = %g px, th2 = %g px)', ...
-                upper(cfg.sessionType),repetitionIndex,spatialSigma, ...
+                upper(cfg.sessionType),repetitionNumber,spatialSigma, ...
                 opts.vfs_post_filter_sigma));
         end
     end
@@ -731,6 +752,9 @@ if strcmp(sessionType,'short')
 
     cfg.blockFiles = resolve_recorded_paths( ...
         shortSession.camera.tifFile,sessionFolder);
+    cfg.originalBlockIndices = (1:cfg.nBlocks)';
+    cfg.skippedBlocks = strings(0,1);
+    cfg.expectedFrameCounts = nan(cfg.nBlocks,1);
     cfg.blockFrameTimes = shortSession.camera.frameTime_sec;
     cfg.blockStartGetSecs = double( ...
         shortSession.camera.startGetSecs_sec(:));
@@ -756,13 +780,18 @@ else
         end
     end
 
-    cfg.blockFiles = resolve_recorded_paths( ...
-        result.camera.tifFile,sessionFolder);
-    cfg.blockFrameTimes = result.camera.frameTime_sec;
+    [cfg.originalBlockIndices,cfg.blockFiles,cfg.expectedFrameCounts, ...
+        cfg.skippedBlocks] = select_completed_long_blocks(result,sessionFolder);
+    cfg.blockNames = cfg.blockNames(cfg.originalBlockIndices);
+    cfg.blockRepetition = cfg.blockRepetition(cfg.originalBlockIndices);
+    cfg.nBlocks = numel(cfg.originalBlockIndices);
+    cfg.blockFrameTimes = result.camera.frameTime_sec(cfg.originalBlockIndices);
     cfg.blockStartGetSecs = double( ...
-        result.camera.startGetSecs_sec(:));
+        result.camera.startGetSecs_sec(cfg.originalBlockIndices));
     cfg.blockFirstStimFlip_sec = double( ...
-        result.block.firstStimFlip_sec(:));
+        result.block.firstStimFlip_sec(cfg.originalBlockIndices));
+    cfg.blockStartGetSecs = cfg.blockStartGetSecs(:);
+    cfg.blockFirstStimFlip_sec = cfg.blockFirstStimFlip_sec(:);
     cfg.ptbT0GetSecs_sec = double(result.clock.ptbT0GetSecs_sec);
 end
 
@@ -770,13 +799,16 @@ if cfg.preITI_sec <= 0
     error('Analysis requires a positive pre-stimulus ITI.');
 end
 
+[cfg.repetitionNumbers,~,cfg.blockRepetitionIndex] = unique(cfg.blockRepetition);
+cfg.nRepetitions = numel(cfg.repetitionNumbers);
+cfg.blockDirectionIndex = arrayfun(@direction_name_to_index,cfg.blockNames);
 cfg.baselineFiles = cell(cfg.nRepetitions,1);
 cfg.baselineFrameTimes = cell(cfg.nRepetitions,1);
 cfg.baselineReferenceBlockIndex = nan(cfg.nRepetitions,1);
 
 for repetitionIndex = 1:cfg.nRepetitions
     referenceBlockIndex = find( ...
-        cfg.blockRepetition == repetitionIndex,1,'first');
+        cfg.blockRepetitionIndex == repetitionIndex,1,'first');
 
     if isempty(referenceBlockIndex)
         error('No block exists for repetition %d.',repetitionIndex);
@@ -802,8 +834,9 @@ if strcmp(sessionType,'short') && ...
     cfg.period_sec = double(shortSession.block.period_sec(:));
 elseif strcmp(sessionType,'long') && ...
         isfield(result.block,'period_sec') && ...
-        numel(result.block.period_sec) == cfg.nBlocks
-    cfg.period_sec = double(result.block.period_sec(:));
+        numel(result.block.period_sec) == numel(result.block.names)
+    cfg.period_sec = double(result.block.period_sec(cfg.originalBlockIndices));
+    cfg.period_sec = cfg.period_sec(:);
 end
 
 cfg.azimuthTrajectorySpan_deg = diff(cfg.azimuthRange_deg);
@@ -860,9 +893,67 @@ cfg.directionNames = [ ...
     "temporal_to_nasal"; ...
     "inferior_to_superior"; ...
     "superior_to_inferior"];
-cfg.analysisVersion = "2.0";
+cfg.analysisVersion = "2.1";
 opts.azimuth_range_deg = cfg.azimuthRange_deg;
 opts.elevation_range_deg = cfg.elevationRange_deg;
+end
+
+
+function [indices,files,frameCounts,skipped] = ...
+        select_completed_long_blocks(result,sessionFolder)
+nBlocks = numel(result.block.names);
+files = cell(nBlocks,1);
+frameCounts = nan(nBlocks,1);
+excluded = strings(nBlocks,1);
+camera = result.camera;
+hasFrameCounts = isfield(camera,'tiffFrameCount');
+hasLastFlips = isfield(result.block,'lastStimFlip_sec');
+for blockIndex = 1:nBlocks
+    path = '';
+    if blockIndex <= numel(camera.tifFile)
+        path = resolve_recorded_path(camera.tifFile(blockIndex),sessionFolder,false);
+    end
+    expectedFrames = NaN;
+    reason = "";
+    if isempty(path) || dir(path).bytes == 0
+        reason = "TIFF absent or empty";
+    elseif ~isfinite(result.block.firstStimFlip_sec(blockIndex)) || ...
+            (hasLastFlips && ~isfinite(result.block.lastStimFlip_sec(blockIndex)))
+        reason = "stimulus timing incomplete";
+    elseif hasFrameCounts
+        expectedFrames = double(camera.tiffFrameCount(blockIndex));
+        if ~isfinite(expectedFrames) || expectedFrames <= 0
+            reason = "TIFF frame count not finalized";
+        elseif isfield(camera,'actualFrameCount') && ...
+                camera.actualFrameCount(blockIndex) ~= expectedFrames
+            reason = "recorded and written frame counts differ";
+        elseif ~isempty(camera.frameTime_sec{blockIndex}) && ...
+                numel(camera.frameTime_sec{blockIndex}) ~= expectedFrames
+            reason = "camera timestamps and TIFF frame count differ";
+        end
+    end
+
+    if strlength(reason) > 0
+        excluded(blockIndex) = sprintf('Block %d (%s): %s', ...
+            blockIndex,string(result.block.names(blockIndex)),reason);
+        continue;
+    end
+    files{blockIndex} = path;
+    frameCounts(blockIndex) = expectedFrames;
+end
+
+included = strlength(excluded) == 0;
+indices = find(included);
+files = files(included);
+frameCounts = frameCounts(included);
+skipped = excluded(~included);
+if isempty(indices)
+    error('No completed long blocks were found in %s.',sessionFolder);
+end
+fprintf('Using completed long blocks: %s\n', mat2str(indices'));
+for message = skipped(:)'
+    fprintf('Skipped %s\n',message);
+end
 end
 
 
@@ -877,7 +968,13 @@ end
 end
 
 
-function path = resolve_recorded_path(recordedPath,sessionFolder)
+function path = resolve_recorded_path(recordedPath,sessionFolder,requireExisting)
+if nargin < 3
+    requireExisting = true;
+end
+if iscell(recordedPath)
+    recordedPath = recordedPath{1};
+end
 recordedPath = char(string(recordedPath));
 
 if isfile(recordedPath)
@@ -889,7 +986,10 @@ end
 path = fullfile(sessionFolder,[name extension]);
 
 if ~isfile(path)
-    error('Recorded TIFF file was not found: %s',recordedPath);
+    if requireExisting
+        error('Recorded TIFF file was not found: %s',recordedPath);
+    end
+    path = '';
 end
 end
 
@@ -915,8 +1015,8 @@ for repetitionIndex = 2:cfg.nRepetitions
         cfg.baselineFiles{repetitionIndex}, ...
         cfg.baselineFrameTimes{repetitionIndex}, ...
         cfg.baselineDuration_sec,cfg.cameraFPS);
-    shiftXY = estimate_integer_translation( ...
-        baselineMean,referenceMean,opts);
+    shiftXY = estimate_block_translation(baselineMean,referenceMean, ...
+        make_registration_template(referenceMean,opts),opts);
     baselineMeans{repetitionIndex} = process_frame( ...
         baselineMean,shiftXY,opts);
     infoOut(repetitionIndex).tifFile = ...
@@ -966,7 +1066,8 @@ end
 
 function blockConfig = make_direction_block_config(cfg,blockIndex)
 blockConfig = struct();
-blockConfig.blockIndex = blockIndex;
+blockConfig.blockIndex = cfg.originalBlockIndices(blockIndex);
+blockConfig.expectedFrameCount = cfg.expectedFrameCounts(blockIndex);
 blockConfig.blockName = cfg.blockNames(blockIndex);
 blockConfig.tifFile = cfg.blockFiles{blockIndex};
 blockConfig.frameTimes = cfg.blockFrameTimes{blockIndex};
@@ -983,8 +1084,8 @@ end
 
 function print_block_progress(cfg,blockIndex,repetitionIndex,blockResult)
 fprintf('\nBlock %d/%d (%s), repetition %d\n', ...
-    blockIndex,cfg.nBlocks,char(cfg.blockNames(blockIndex)), ...
-    repetitionIndex);
+    cfg.originalBlockIndices(blockIndex),cfg.nBlocks, ...
+    char(cfg.blockNames(blockIndex)),repetitionIndex);
 
 for sweepIndex = 1:numel(blockResult.framesPerSweep)
     fprintf(['  sweep %02d: normalized variance %.3f, retained=%d, ' ...
@@ -1006,6 +1107,10 @@ tifFile = blockConfig.tifFile;
 info = imfinfo(tifFile);
 nFrames = numel(info);
 clear info;
+if isfinite(blockConfig.expectedFrameCount) && nFrames ~= blockConfig.expectedFrameCount
+    error('TIFF contains %d frames but %d were recorded: %s', ...
+        nFrames,blockConfig.expectedFrameCount,tifFile);
+end
 
 if nFrames < 1
     error('Block TIFF contains no frames: %s',tifFile);
@@ -1039,35 +1144,64 @@ baselineSource = char(blockConfig.baselineReferenceSource);
 baselineFrameCount = 0;
 blockShiftXY = [0 0];
 baselineForBlock = baselineMean;
-usedBlockPreITI = false;
-
 baselineStart = max(frameTimes(1), ...
     stimulusStart-blockConfig.baselineDuration_sec);
 baselineIndices = find(frameTimes >= baselineStart & ...
     frameTimes < stimulusStart);
+hasBlockBaseline = numel(baselineIndices) >= 3;
 
-if numel(baselineIndices) >= 3
+registration = make_registration_template(referenceMean,opts);
+if hasBlockBaseline
     blockBaselineRaw = mean_selected_tiff_frames_reader( ...
         tiffReader,baselineIndices);
-    blockShiftXY = estimate_integer_translation( ...
-        blockBaselineRaw,referenceMean,opts);
-    baselineForBlock = process_frame( ...
-        blockBaselineRaw,blockShiftXY,opts);
-    baselineSource = 'block_preiti';
-    baselineFrameCount = numel(baselineIndices);
-    usedBlockPreITI = true;
+    blockShiftXY = estimate_block_translation( ...
+        blockBaselineRaw,referenceMean,registration,opts);
 else
     warning(['Block %d has fewer than 3 pre-stimulus frames; ' ...
         'using the repetition reference image.'],blockIndex);
+    if opts.register_blocks
+        sampleIndices = evenly_spaced_indices( ...
+            stimulusFrameIndices,opts.registration_sample_frames);
+        blockMean = mean_selected_tiff_frames_reader(tiffReader,sampleIndices);
+        blockShiftXY = estimate_block_translation( ...
+            blockMean,referenceMean,registration,opts);
+    end
 end
 
-if ~usedBlockPreITI
-    sampleIndices = evenly_spaced_indices( ...
-        stimulusFrameIndices,opts.registration_sample_frames);
-    blockMean = mean_selected_tiff_frames_reader( ...
-        tiffReader,sampleIndices);
-    blockShiftXY = estimate_integer_translation( ...
-        blockMean,referenceMean,opts);
+frameShiftXY = repmat(blockShiftXY,nFrames,1);
+motionSampleCount = 0;
+if opts.register_blocks && opts.register_sweeps && ~isempty(registration)
+    [frameShiftXY,motionSampleCount] = track_frame_translation( ...
+        tiffReader,frameTimes,[baselineIndices;stimulusFrameIndices], ...
+        blockShiftXY,registration,blockConfig,opts);
+end
+
+if opts.register_blocks
+    shiftFromStart = frameShiftXY - frameShiftXY(1,:);
+    peakFromReference = max(hypot(frameShiftXY(:,1),frameShiftXY(:,2)));
+    peakFromStart = max(hypot(shiftFromStart(:,1),shiftFromStart(:,2)));
+    threshold = opts.motion_warning_threshold_pix;
+    if max(peakFromReference,peakFromStart) >= threshold
+        warning('intrinsic:MotionDetected', ...
+            ['Block %d (%s): motion detected. Peak displacement was %.1f ' ...
+            'native pixels from the session reference and %.1f from the ' ...
+            'block start (threshold %.1f).'], ...
+            blockIndex,char(blockConfig.blockName), ...
+            peakFromReference,peakFromStart,threshold);
+    end
+end
+
+if hasBlockBaseline
+    baselineShifts = frameShiftXY(baselineIndices,:);
+    blockShiftXY = median(baselineShifts,1);
+    if any(max(baselineShifts,[],1)-min(baselineShifts,[],1) > .5)
+        baselineForBlock = mean_registered_frames( ...
+            tiffReader,baselineIndices,frameShiftXY,opts);
+    else
+        baselineForBlock = process_frame(blockBaselineRaw,blockShiftXY,opts);
+    end
+    baselineSource = 'block_preiti';
+    baselineFrameCount = numel(baselineIndices);
 end
 
 mapSize = size(baselineForBlock);
@@ -1097,7 +1231,7 @@ for sweepIndex = 1:blockConfig.sweepsPerBlock
         exp(-1i*phaseRadians(:)');
     sweepResult = analyze_single_sweep( ...
         tiffReader,tifFile,frameIndices,complexWeights, ...
-        baselineForBlock,referenceMean,blockShiftXY,opts);
+        baselineForBlock,frameShiftXY,opts);
     sweepShiftXY(sweepIndex,:) = sweepResult.shiftXY;
     normalizedVariance(sweepIndex) = sweepResult.normalizedVariance;
     retainedSweeps(sweepIndex) = ...
@@ -1126,6 +1260,9 @@ blockResult.retainedSweeps = retainedSweeps;
 blockResult.framesPerSweep = framesPerSweep;
 blockResult.registrationShiftXY_pix = blockShiftXY;
 blockResult.sweepRegistrationShiftXY_pix = sweepShiftXY;
+blockResult.motionSampleCount = motionSampleCount;
+blockResult.motionShiftRangeXY_pix = [min(frameShiftXY,[],1);max(frameShiftXY,[],1)];
+blockResult.frameRegistrationShiftXY_pix = frameShiftXY;
 blockResult.timingSource = timingSource;
 blockResult.baselineSource = baselineSource;
 blockResult.baselineFrameCount = baselineFrameCount;
@@ -1141,18 +1278,7 @@ end
 
 function sweepResult = analyze_single_sweep( ...
         tiffReader,tifFile,frameIndices,complexWeights, ...
-        baselineForBlock,referenceMean,blockShiftXY,opts)
-thisShiftXY = blockShiftXY;
-
-if opts.register_blocks && opts.register_sweeps
-    registrationIndices = evenly_spaced_indices(frameIndices, ...
-        opts.registration_sample_frames_per_sweep);
-    sweepMean = mean_selected_tiff_frames_reader( ...
-        tiffReader,registrationIndices);
-    thisShiftXY = estimate_integer_translation( ...
-        sweepMean,referenceMean,opts);
-end
-
+        baselineForBlock,frameShiftXY,opts)
 mapSize = size(baselineForBlock);
 baselineValid = isfinite(baselineForBlock) & baselineForBlock > 0;
 baselineDenominator = max(baselineForBlock,eps);
@@ -1162,7 +1288,7 @@ validCoefficient = baselineValid;
 for localFrameIndex = 1:numel(frameIndices)
     frame = read_tiff_frame_reader( ...
         tiffReader,frameIndices(localFrameIndex));
-    frame = process_frame(frame,thisShiftXY,opts);
+    frame = process_frame(frame,frameShiftXY(frameIndices(localFrameIndex),:),opts);
 
     if ~isequal(size(frame),mapSize)
         error(['Processed TIFF frame size does not match the baseline ' ...
@@ -1170,7 +1296,7 @@ for localFrameIndex = 1:numel(frameIndices)
     end
 
     deltaAbsorbance = log10(max(frame,eps)./baselineDenominator);
-    validPixel = isfinite(deltaAbsorbance) & baselineValid;
+    validPixel = isfinite(frame) & isfinite(deltaAbsorbance) & baselineValid;
     coefficient(validPixel) = coefficient(validPixel) + ...
         deltaAbsorbance(validPixel)*complexWeights(localFrameIndex);
     validCoefficient = validCoefficient & validPixel;
@@ -1179,7 +1305,7 @@ end
 coefficient(~validCoefficient) = complex(NaN,NaN);
 
 sweepResult = struct();
-sweepResult.shiftXY = thisShiftXY;
+sweepResult.shiftXY = median(frameShiftXY(frameIndices,:),1);
 sweepResult.normalizedVariance = ...
     calculate_phase_map_normalized_variance( ...
     coefficient,validCoefficient);
@@ -1288,7 +1414,7 @@ SessionType = repmat(string(cfg.sessionType),nSweeps,1);
 ImagingLight = repmat(string(cfg.imagingLight),nSweeps,1);
 ShortSession = repmat(cfg.shortSessionIndex,nSweeps,1);
 Repetition = repmat(cfg.blockRepetition(blockIndex),nSweeps,1);
-BlockIndex = repmat(blockIndex,nSweeps,1);
+BlockIndex = repmat(cfg.originalBlockIndices(blockIndex),nSweeps,1);
 BlockName = repmat(cfg.blockNames(blockIndex),nSweeps,1);
 SweepIndex = (1:nSweeps)';
 NormalizedVariance = blockResult.normalizedVariance(:);
@@ -1348,7 +1474,8 @@ elevationGradientAngle = atan2(-elevationDy,elevationDx);
 vfs = sin(elevationGradientAngle-azimuthGradientAngle);
 vfsUnfiltered = vfs;
 vfs = haiderlab_vfs_post_filter(vfs,th2);
-vfs = max(-1,min(1,vfs));
+validVFS = isfinite(vfs);
+vfs(validVFS) = max(-1,min(1,vfs(validVFS)));
 
 maps = struct();
 maps.azimuth_deg = azimuth_deg;
@@ -1377,6 +1504,12 @@ maps.repetition = 0;
 maps.repetitionCount = nRepetitions;
 maps.combinationMethod = ...
     "pixelwise_median_of_repetition_coordinate_maps";
+recordedDirections = accumarray( ...
+    [cfg.blockRepetitionIndex cfg.blockDirectionIndex],1,[nRepetitions 4]) > 0;
+azimuthPairs = all(recordedDirections(:,1:2),2);
+elevationPairs = all(recordedDirections(:,3:4),2);
+maps.minimumAzimuthRepetitionSupport = floor(nnz(azimuthPairs)/2) + 1;
+maps.minimumElevationRepetitionSupport = floor(nnz(elevationPairs)/2) + 1;
 maps.minimumRepetitionSupport = floor(nRepetitions/2) + 1;
 
 [maps.azimuth_deg,maps.azimuthRepetitionSupportCount] = ...
@@ -1384,9 +1517,9 @@ maps.minimumRepetitionSupport = floor(nRepetitions/2) + 1;
 [maps.elevation_deg,maps.elevationRepetitionSupportCount] = ...
     median_repetition_field(repetitionMaps,'elevation_deg');
 azimuthSupported = maps.azimuthRepetitionSupportCount >= ...
-    maps.minimumRepetitionSupport;
+    maps.minimumAzimuthRepetitionSupport;
 elevationSupported = maps.elevationRepetitionSupportCount >= ...
-    maps.minimumRepetitionSupport;
+    maps.minimumElevationRepetitionSupport;
 maps.azimuth_deg(~azimuthSupported) = NaN;
 maps.elevation_deg(~elevationSupported) = NaN;
 % Exclude median coordinates outside the physical screen before VFS.
@@ -1403,7 +1536,8 @@ maps.vfs = sin(elevationGradientAngle-azimuthGradientAngle);
 maps.vfsUnfiltered = maps.vfs;
 maps.vfs = haiderlab_vfs_post_filter(maps.vfs, ...
     repetitionMaps(1).vfsPostFilterSigma_px);
-maps.vfs = max(-1,min(1,maps.vfs));
+validVFS = isfinite(maps.vfs);
+maps.vfs(validVFS) = max(-1,min(1,maps.vfs(validVFS)));
 maps.vfsPostFiltered = maps.vfs;
 
 maps.spatialFilterSigma_px = ...
@@ -1503,7 +1637,7 @@ layout = tiledlayout(fig,1,4,'TileSpacing','compact', ...
 title(layout,figureTitle,'Interpreter','none');
 
 ax1 = nexttile(layout);
-imagesc(ax1,maps.azimuth_deg);
+imagesc(ax1,maps.azimuth_deg,'AlphaData',isfinite(maps.azimuth_deg));
 axis(ax1,'image','off');
 title(ax1,'Azimuth (deg)');
 clim(ax1,cfg.azimuthRange_deg);
@@ -1511,7 +1645,7 @@ colormap(ax1,turbo(256));
 colorbar(ax1);
 
 ax2 = nexttile(layout);
-imagesc(ax2,maps.elevation_deg);
+imagesc(ax2,maps.elevation_deg,'AlphaData',isfinite(maps.elevation_deg));
 axis(ax2,'image','off');
 title(ax2,'Elevation (deg)');
 clim(ax2,cfg.elevationRange_deg);
@@ -1519,7 +1653,7 @@ colormap(ax2,turbo(256));
 colorbar(ax2);
 
 ax3 = nexttile(layout);
-imagesc(ax3,maps.vfsUnfiltered);
+imagesc(ax3,maps.vfsUnfiltered,'AlphaData',isfinite(maps.vfsUnfiltered));
 axis(ax3,'image','off');
 title(ax3,'Visual field sign');
 clim(ax3,[-1 1]);
@@ -1527,7 +1661,7 @@ colormap(ax3,blue_white_red(256));
 colorbar(ax3);
 
 ax4 = nexttile(layout);
-imagesc(ax4,maps.vfs);
+imagesc(ax4,maps.vfs,'AlphaData',isfinite(maps.vfs));
 axis(ax4,'image','off');
 title(ax4,sprintf('Post-filter visual field sign (th2 = %g px)', ...
     maps.vfsPostFilterSigma_px));
@@ -1564,7 +1698,7 @@ for sigmaIndex = 1:nSigmas
     sigma = sigmas(sigmaIndex);
 
     ax1 = nexttile(layout);
-    imagesc(ax1,maps.azimuth_deg);
+    imagesc(ax1,maps.azimuth_deg,'AlphaData',isfinite(maps.azimuth_deg));
     axis(ax1,'image','off');
     title(ax1,sprintf('th1 = %g px | Azimuth',sigma));
     clim(ax1,cfg.azimuthRange_deg);
@@ -1572,7 +1706,7 @@ for sigmaIndex = 1:nSigmas
     colorbar(ax1);
 
     ax2 = nexttile(layout);
-    imagesc(ax2,maps.elevation_deg);
+    imagesc(ax2,maps.elevation_deg,'AlphaData',isfinite(maps.elevation_deg));
     axis(ax2,'image','off');
     title(ax2,sprintf('th1 = %g px | Elevation',sigma));
     clim(ax2,cfg.elevationRange_deg);
@@ -1580,7 +1714,7 @@ for sigmaIndex = 1:nSigmas
     colorbar(ax2);
 
     ax3 = nexttile(layout);
-    imagesc(ax3,maps.vfsUnfiltered);
+    imagesc(ax3,maps.vfsUnfiltered,'AlphaData',isfinite(maps.vfsUnfiltered));
     axis(ax3,'image','off');
     title(ax3,sprintf('th1 = %g px | VFS',sigma));
     clim(ax3,[-1 1]);
@@ -1588,7 +1722,7 @@ for sigmaIndex = 1:nSigmas
     colorbar(ax3);
 
     ax4 = nexttile(layout);
-    imagesc(ax4,maps.vfs);
+    imagesc(ax4,maps.vfs,'AlphaData',isfinite(maps.vfs));
     axis(ax4,'image','off');
     title(ax4,sprintf(['th1 = %g px | Post-filter VFS ' ...
         '(th2 = %g px)'],sigma,maps.vfsPostFilterSigma_px));
@@ -1621,7 +1755,7 @@ colorIndex(~isfinite(colorIndex)) = 128;
 vfsRGB = reshape(colorMap(colorIndex(:),:), ...
     [size(vfs,1),size(vfs,2),3]);
 alpha = opts.overlay_alpha*min(1,abs(vfsClipped));
-alpha(~isfinite(alpha)) = 0;
+alpha(~isfinite(vfs)) = 0;
 alpha = repmat(alpha,1,1,3);
 overlay = backgroundRGB.*(1-alpha) + vfsRGB.*alpha;
 overlay = max(0,min(1,overlay));
@@ -1739,6 +1873,144 @@ indices = indices(selection);
 end
 
 
+function registration = make_registration_template(reference,opts)
+registration = [];
+if ~opts.register_blocks || min(size(reference)) < 8
+    return;
+end
+nativeSize = size(reference);
+targetSize = max(8,round(nativeSize * min(1,160/max(nativeSize))));
+reference = imresize(reference,targetSize,'bilinear');
+scaleXY = fliplr(targetSize./nativeSize);
+if isempty(opts.registration_roi)
+    rowBounds = round(targetSize(1)*[.30 .70]);
+    columnBounds = round(targetSize(2)*[.30 .70]);
+else
+    rect = double(opts.registration_roi(:)');
+    columnBounds = round((rect(1)+[0 rect(3)-1])*scaleXY(1));
+    rowBounds = round((rect(2)+[0 rect(4)-1])*scaleXY(2));
+end
+rows = max(1,rowBounds(1)):min(targetSize(1),rowBounds(2));
+columns = max(1,columnBounds(1)):min(targetSize(2),columnBounds(2));
+if numel(rows) < 4 || numel(columns) < 4
+    error('Registration ROI must overlap at least 4-by-4 registration pixels.');
+end
+
+highpass = vessel_contrast(reference);
+template = highpass(rows,columns);
+if std(template(:)) <= eps
+    return;
+end
+searchRadius = round(max(targetSize)/4);
+registration.targetSize = targetSize;
+registration.scaleXY = scaleXY;
+registration.template = template;
+registration.zeroShiftYX = [rows(end) columns(end)];
+registration.searchRows = max(numel(rows),rows(end)-searchRadius): ...
+    min(targetSize(1),rows(end)+searchRadius);
+registration.searchColumns = max(numel(columns),columns(end)-searchRadius): ...
+    min(targetSize(2),columns(end)+searchRadius);
+end
+
+
+function filtered = vessel_contrast(frame)
+filtered = imgaussfilt(frame,.5)-imgaussfilt(frame,2.5);
+end
+
+
+function shiftXY = match_registration_template(frame,registration)
+shiftXY = [NaN NaN];
+resized = imresize(frame,registration.targetSize,'bilinear');
+correlation = normxcorr2(registration.template,vessel_contrast(resized));
+window = correlation(registration.searchRows,registration.searchColumns);
+[score,peak] = max(window(:));
+if ~isfinite(score) || score < .5
+    return;
+end
+[y,x] = ind2sub(size(window),peak);
+matchedYX = [registration.searchRows(y),registration.searchColumns(x)];
+if y > 1 && y < size(window,1)
+    matchedYX(1) = matchedYX(1)+subpixel_peak(window(y-1:y+1,x));
+end
+if x > 1 && x < size(window,2)
+    matchedYX(2) = matchedYX(2)+subpixel_peak(window(y,x-1:x+1));
+end
+shiftXY = fliplr(registration.zeroShiftYX-matchedYX)./registration.scaleXY;
+end
+
+
+function offset = subpixel_peak(values)
+curvature = values(1)-2*values(2)+values(3);
+offset = 0;
+if curvature < 0
+    offset = .5*(values(1)-values(3))/curvature;
+end
+end
+
+
+function shiftXY = estimate_block_translation(frame,reference,registration,opts)
+shiftXY = [NaN NaN];
+if ~isempty(registration)
+    shiftXY = match_registration_template(frame,registration);
+end
+if any(~isfinite(shiftXY))
+    shiftXY = estimate_integer_translation(frame,reference,opts);
+end
+end
+
+
+function [frameShifts,nMatches] = track_frame_translation( ...
+        reader,frameTimes,indices,blockShift,registration,blockConfig,opts)
+frameShifts = repmat(blockShift,numel(frameTimes),1);
+indices = unique(indices);
+nMatches = 0;
+if numel(indices) < 2
+    return;
+end
+
+duration = frameTimes(indices(end))-frameTimes(indices(1));
+nSamples = max(ceil(duration/1.5)+1, ...
+    opts.registration_sample_frames_per_sweep*blockConfig.sweepsPerBlock);
+sampleIndices = evenly_spaced_indices(indices,nSamples);
+shifts = nan(numel(sampleIndices),2);
+for j = 1:numel(sampleIndices)
+    frame = read_tiff_frame_reader(reader,sampleIndices(j));
+    shifts(j,:) = match_registration_template(frame,registration);
+end
+
+matched = all(isfinite(shifts),2);
+nMatches = nnz(matched);
+if nMatches < max(2,ceil(numel(sampleIndices)/2))
+    warning(['Block %d has only %d/%d vessel matches; ' ...
+        'using a constant block translation.'], ...
+        blockConfig.blockIndex,nMatches,numel(sampleIndices));
+    return;
+end
+
+sampleTimes = frameTimes(sampleIndices(matched));
+sampleShifts = movmedian(shifts(matched,:),3,1);
+boundedTimes = min(max(frameTimes,sampleTimes(1)),sampleTimes(end));
+frameShifts = interp1(sampleTimes(:),sampleShifts,boundedTimes(:),'linear');
+end
+
+
+function result = mean_registered_frames(reader,indices,frameShifts,opts)
+firstIndex = indices(1);
+first = read_tiff_frame_reader(reader,firstIndex);
+sumFrames = process_frame(first,frameShifts(firstIndex,:),opts);
+validCount = double(isfinite(sumFrames));
+sumFrames(~validCount) = 0;
+for index = indices(2:end)'
+    frame = read_tiff_frame_reader(reader,index);
+    frame = process_frame(frame,frameShifts(index,:),opts);
+    valid = isfinite(frame);
+    sumFrames(valid) = sumFrames(valid)+frame(valid);
+    validCount(valid) = validCount(valid)+1;
+end
+result = sumFrames./validCount;
+end
+
+
 function shiftXY = estimate_integer_translation(moving,fixed,opts)
 shiftXY = [0 0];
 
@@ -1770,12 +2042,11 @@ try
         fixedForRegistration,'translation');
 
     if isprop(transform,'A')
-        transformMatrix = transform.A;
+        offsetXY = transform.A(1:2,3)';
     else
-        transformMatrix = transform.T;
+        offsetXY = transform.T(3,1:2);
     end
-
-    shiftXY = round(transformMatrix(3,1:2)/registrationScale);
+    shiftXY = round(offsetXY/registrationScale);
 
     if any(abs(shiftXY) > max(size(fixed))/4)
         warning(['Estimated registration shift [%d %d] is too large; ' ...
@@ -1791,7 +2062,14 @@ end
 
 
 function processed = process_frame(frame,shiftXY,opts)
-processed = translate_integer(frame,shiftXY);
+if opts.spatial_bin > 1 && isempty(opts.crop_rect)
+    targetSize = max(1,floor(size(frame)/opts.spatial_bin));
+    shiftXY = shiftXY.*fliplr(targetSize./size(frame));
+    frame = imresize(frame,targetSize,'bilinear');
+    processed = translate_frame(frame,shiftXY);
+    return;
+end
+processed = translate_frame(frame,shiftXY);
 
 if ~isempty(opts.crop_rect)
     rect = round(double(opts.crop_rect(:)'));
@@ -1813,6 +2091,19 @@ if opts.spatial_bin > 1
     targetSize = max(1,floor(size(processed)/opts.spatial_bin));
     processed = imresize(processed,targetSize,'bilinear');
 end
+end
+
+
+function shifted = translate_frame(frame,shiftXY)
+if ~any(shiftXY)
+    shifted = frame;
+    return;
+end
+if any(shiftXY ~= round(shiftXY))
+    shifted = imtranslate(frame,shiftXY,'linear','FillValues',NaN);
+    return;
+end
+shifted = translate_integer(frame,shiftXY);
 end
 
 
